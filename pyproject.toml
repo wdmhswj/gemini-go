@@ -1,0 +1,33 @@
+[project]
+name = "gemini-go-mcp"
+version = "0.1.0"
+description = "Antigravity-native MCP server delegating contract-bound workspace tasks from Gemini models to OpenCode Go subagents (DeepSeek, GLM, Kimi, MiniMax)."
+readme = "README.md"
+requires-python = ">=3.10,<3.13"
+license = { text = "MIT" }
+authors = [{ name = "gemini-go" }]
+keywords = ["antigravity", "gemini", "opencode-go", "deepseek", "mcp", "subagent"]
+dependencies = [
+    "mcp[cli]>=1.30,<2",
+    "pydantic>=2,<3",
+    "openai>=1.40,<3",
+    "httpx[socks]>=0.27,<1",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<10"]
+
+[project.scripts]
+gemini-go-mcp = "gemini_go_mcp.server:main"
+
+[project.urls]
+Homepage = "https://github.com/wdmhswj/gemini-go"
+Repository = "https://github.com/wdmhswj/gemini-go"
+Issues = "https://github.com/wdmhswj/gemini-go/issues"
+
+[build-system]
+requires = ["hatchling>=1.25,<2"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/gemini_go_mcp"]

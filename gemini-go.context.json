@@ -1,0 +1,6 @@
+{
+  "contract": "contract.py defines strict Pydantic v2 TaskContractInput (no extra keys, no Bash) and compiles EffectivePolicy with immutable built-in deny patterns.",
+  "models": "models.py maps public profiles (deepseek-flash, deepseek-pro, glm, glm-flash, glm-5.4, kimi, minimax, minimax-flash) and allowlisted OpenCode Go IDs.",
+  "format": "result_format.format_sync_result(result: dict) -> str emits [gemini-go handoff] by default, or [gemini-go compact] when GEMINI_GO_COMPACT=1 and all verification checks pass.",
+  "deploy": "deploy.py manages Antigravity plugin/standalone installs with SHA-256 backups and drift detection without touching ~/.gemini/config/config.json."
+}

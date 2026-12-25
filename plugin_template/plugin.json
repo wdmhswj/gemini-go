@@ -1,0 +1,15 @@
+{
+  "name": "gemini-go",
+  "displayName": "Gemini Go Subagent (OpenCode Go)",
+  "version": "0.1.0",
+  "description": "Delegate contract-bound coding edits, tests, documentation, and read-only analysis from Antigravity Gemini models to OpenCode Go subagents (DeepSeek, GLM, Kimi, MiniMax).",
+  "suggestedPrompts": [
+    "List available OpenCode Go subagent models and verify server health",
+    "Delegate a read-only code review to DeepSeek V4.1 Flash with an explicit Task Contract",
+    "Plan this feature with Gemini and delegate file edits to OpenCode Go subagent"
+  ],
+  "author": {
+    "name": "gemini-go"
+  },
+  "repository": "https://github.com/wdmhswj/gemini-go"
+}
