@@ -1,6 +1,6 @@
 [project]
 name = "gemini-go-mcp"
-version = "0.1.0"
+version = "0.1.1"
 description = "Antigravity-native MCP server delegating contract-bound workspace tasks from Gemini models to OpenCode Go subagents (DeepSeek, GLM, Kimi, MiniMax)."
 readme = "README.md"
 requires-python = ">=3.10,<3.13"

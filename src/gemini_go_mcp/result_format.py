@@ -7,13 +7,20 @@ from typing import Any
 
 
 def _token_summary(tokens: dict[str, Any]) -> str:
-    base = f"{tokens.get('total', 0)} tokens"
-    cache_hit = int(tokens.get("cache_hit", 0))
-    prompt = int(tokens.get("prompt", 0))
+    total = int(tokens.get("total", 0) or 0)
+    prompt = int(tokens.get("prompt", 0) or 0)
+    completion = int(tokens.get("completion", 0) or 0)
+    cache_hit = int(tokens.get("cache_hit", 0) or 0)
+    details: list[str] = []
+    if prompt > 0 or completion > 0:
+        details.append(f"in={prompt}")
+        details.append(f"out={completion}")
     if cache_hit > 0 and prompt > 0:
         pct = min(100, round(cache_hit * 100 / prompt))
-        return f"{base} (cache hit {pct}%)"
-    return base
+        details.append(f"cache hit {pct}%")
+    if details:
+        return f"{total} tokens ({', '.join(details)})"
+    return f"{total} tokens"
 
 
 def build_handoff(result: dict[str, Any]) -> dict[str, Any] | None:
@@ -121,7 +128,6 @@ def format_sync_result(result: dict[str, Any]) -> str:
             and v["mutation_integrity"] in ("verified_at_commit", "not_applicable")
         ):
             compact = {
-                "model": handoff["model"],
                 "changed_files": [
                     {"path": item["path"], "status": item["status"]}
                     for item in handoff["changed_files"]

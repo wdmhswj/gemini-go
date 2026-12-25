@@ -112,3 +112,24 @@ def test_tools_crud_and_policy_enforcement(tmp_path: Path):
     assert execute_tool(
         "NotebookEdit", {"path": "nb.ipynb", "edit_mode": "delete", "cell_index": 0}, state
     ).startswith("OK: deleted")
+
+
+def test_edit_charges_delta_bytes_not_whole_file(tmp_path: Path):
+    big = tmp_path / "large.txt"
+    big.write_text("x" * 20_000 + "\nTARGET_LINE\n", encoding="utf-8")
+    policy = compile_policy(
+        {"permissions": {"tools": ["Edit"], "read_paths": ["large.txt"], "write_paths": ["large.txt"]}},
+        readonly=False,
+        workspace=tmp_path,
+    )
+    # Budget is far smaller than the 20KB file, yet big enough for the replaced snippet.
+    budget = MutationBudget(limit=100)
+    state = ToolContextState(workspace=tmp_path, policy=policy, mutation_budget=budget)
+    out = execute_tool(
+        "Edit",
+        {"path": "large.txt", "old_string": "TARGET_LINE", "new_string": "UPDATED_LINE"},
+        state,
+    )
+    assert out.startswith("OK: replaced 1")
+    assert budget.used == len(b"UPDATED_LINE")
+    assert "UPDATED_LINE" in big.read_text(encoding="utf-8")

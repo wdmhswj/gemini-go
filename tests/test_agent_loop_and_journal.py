@@ -151,3 +151,43 @@ def test_background_job_manager_steering(tmp_path: Path):
         assert result["status"] == "completed"
         assert result["result"]["model"]["provider_model"] == "kimi-k3.2-flash"
         assert any("prioritize src/" in m for m in seen_user_msgs)
+
+
+def test_sse_stream_assembly():
+    from gemini_go_mcp.provider import _assemble_stream
+
+    chunks = [
+        {"model": "deepseek-v4.1-flash", "choices": [{"delta": {"reasoning_content": "think "}}]},
+        {"choices": [{"delta": {"reasoning_content": "more", "content": "ok"}}]},
+        {
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {"index": 0, "id": "call_1", "type": "function", "function": {"name": "Re", "arguments": '{"pa'}}
+                        ]
+                    }
+                }
+            ]
+        },
+        {
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [{"index": 0, "function": {"name": "ad", "arguments": 'th":"a.py"}'}}]
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ]
+        },
+        {"choices": [], "usage": {"prompt_tokens": 500, "completion_tokens": 40, "total_tokens": 540}},
+    ]
+    assembled = _assemble_stream(chunks)
+    assert assembled["model"] == "deepseek-v4.1-flash"
+    msg = assembled["choices"][0]["message"]
+    assert msg["reasoning_content"] == "think more"
+    assert msg["content"] == "ok"
+    assert msg["tool_calls"][0]["id"] == "call_1"
+    assert msg["tool_calls"][0]["function"] == {"name": "Read", "arguments": '{"path":"a.py"}'}
+    assert assembled["choices"][0]["finish_reason"] == "tool_calls"
+    assert assembled["usage"]["total_tokens"] == 540

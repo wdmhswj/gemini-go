@@ -1,7 +1,7 @@
 {
   "name": "gemini-go",
   "displayName": "Gemini Go Subagent (OpenCode Go)",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Delegate contract-bound coding edits, tests, documentation, and read-only analysis from Antigravity Gemini models to OpenCode Go subagents (DeepSeek, GLM, Kimi, MiniMax).",
   "suggestedPrompts": [
     "List available OpenCode Go subagent models and verify server health",

@@ -70,6 +70,73 @@ def _sleep_cancelable(seconds: float, cancel_event: threading.Event | None) -> N
         raise ProviderCancelled("provider request cancelled")
 
 
+def _use_streaming(base_url: str) -> bool:
+    override = (os.getenv("GEMINI_GO_STREAM") or "").strip().lower()
+    if override in ("0", "false", "no"):
+        return False
+    if override in ("1", "true", "yes"):
+        return True
+    # Stream SSE for remote endpoints to keep connections alive during long generations.
+    return not is_loopback_url(base_url)
+
+
+def _assemble_stream(stream) -> dict[str, Any]:
+    """Assemble OpenAI chat completion SSE chunks into a standard completion dict."""
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    tool_calls_map: dict[int, dict[str, Any]] = {}
+    finish_reason: str | None = None
+    usage: dict[str, Any] | None = None
+    model = ""
+
+    for chunk in stream:
+        data = chunk.model_dump(exclude_none=True) if hasattr(chunk, "model_dump") else dict(chunk)
+        if data.get("model"):
+            model = str(data["model"])
+        if data.get("usage"):
+            usage = dict(data["usage"])
+        for choice in data.get("choices") or []:
+            if choice.get("finish_reason"):
+                finish_reason = str(choice["finish_reason"])
+            delta = choice.get("delta") or {}
+            if delta.get("content"):
+                content_parts.append(str(delta["content"]))
+            if delta.get("reasoning_content"):
+                reasoning_parts.append(str(delta["reasoning_content"]))
+            for tc in delta.get("tool_calls") or []:
+                idx = int(tc.get("index", 0))
+                slot = tool_calls_map.setdefault(
+                    idx,
+                    {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                )
+                if tc.get("id"):
+                    slot["id"] = str(tc["id"])
+                if tc.get("type"):
+                    slot["type"] = str(tc["type"])
+                fn = tc.get("function") or {}
+                if fn.get("name"):
+                    slot["function"]["name"] += str(fn["name"])
+                if fn.get("arguments"):
+                    slot["function"]["arguments"] += str(fn["arguments"])
+
+    message: dict[str, Any] = {
+        "role": "assistant",
+        "content": "".join(content_parts),
+    }
+    if reasoning_parts:
+        message["reasoning_content"] = "".join(reasoning_parts)
+    if tool_calls_map:
+        message["tool_calls"] = [tool_calls_map[i] for i in sorted(tool_calls_map)]
+
+    payload: dict[str, Any] = {
+        "model": model,
+        "choices": [{"index": 0, "message": message, "finish_reason": finish_reason or "stop"}],
+    }
+    if usage is not None:
+        payload["usage"] = usage
+    return payload
+
+
 def chat_completion(
     config: Config,
     model_id: str,
@@ -95,6 +162,7 @@ def chat_completion(
     if tools:
         arguments["tools"] = tools
 
+    use_stream = _use_streaming(config.base_url)
     headers = {
         "Accept-Encoding": "identity",
         "x-opencode-session": session_id,
@@ -114,8 +182,21 @@ def chat_completion(
                 max_retries=0,
                 http_client=http_client,
             )
-            response = client.chat.completions.create(**arguments)
-            payload = response.model_dump(exclude_none=True)
+            if use_stream:
+                stream = client.chat.completions.create(
+                    **arguments,
+                    stream=True,
+                    stream_options={"include_usage": True},
+                )
+                try:
+                    payload = _assemble_stream(stream)
+                finally:
+                    close_fn = getattr(stream, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+            else:
+                response = client.chat.completions.create(**arguments)
+                payload = response.model_dump(exclude_none=True)
             choices = payload.get("choices") or []
             if not choices:
                 raise ProviderError("provider returned empty choices")

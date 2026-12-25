@@ -331,7 +331,10 @@ def _exec_edit(args: dict, state: ToolContextState) -> str:
     if size > MAX_WRITE_BYTES:
         return f"ERROR: edited content exceeds {MAX_WRITE_BYTES} bytes"
 
-    state.mutation_budget.reserve(size)
+    # Charge mutation budget by delta/replaced bytes rather than whole-file size
+    # so small Edit calls on large files aren't falsely blocked by tight limits.
+    charge_bytes = max(1, len(new.encode("utf-8", errors="replace")) * replacements)
+    state.mutation_budget.reserve(charge_bytes)
     tid = uuid.uuid4().hex
     try:
         after = atomic_write_text(abs_path, new_text, expected_sha256=ident.sha256)
@@ -540,7 +543,8 @@ def _exec_notebook_edit(args: dict, state: ToolContextState) -> str:
     size = len(rendered.encode("utf-8"))
     if size > MAX_WRITE_BYTES:
         return f"ERROR: notebook exceeds {MAX_WRITE_BYTES} bytes"
-    state.mutation_budget.reserve(size)
+    charge_bytes = size if before_sha is None else max(1, len(source.encode("utf-8", errors="replace")))
+    state.mutation_budget.reserve(charge_bytes)
     tid = uuid.uuid4().hex
     after = atomic_write_text(
         abs_path,

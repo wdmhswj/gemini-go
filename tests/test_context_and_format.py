@@ -97,6 +97,8 @@ def test_compact_vs_full_format():
     assert "[gemini-go handoff]" in full
     assert "[gemini-go compact]" in compact
     assert "[gemini-go handoff]" not in compact
+    assert "in=1000, out=200, cache hit 50%" in compact
+    assert '"model":' not in compact.split("[gemini-go compact] ", 1)[1]
     assert len(compact) < len(full)
     assert "[gemini-go handoff]" in fallback_calls
     assert "[gemini-go handoff]" in fallback_missing
