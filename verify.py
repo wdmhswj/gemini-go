@@ -33,6 +33,11 @@ EXPECTED_TOOLS = frozenset(
         "send_delegation_message",
         "cancel_delegation",
         "get_delegation_result",
+        "execute_dag_with_contract",
+        "start_dag_with_contract",
+        "wait_for_dag",
+        "get_dag_status",
+        "get_dag_result",
         "get_mutation_recovery",
         "acknowledge_mutations",
     }
@@ -113,9 +118,52 @@ def _start_mock_server(state: _MockVerifyState) -> tuple[ThreadingHTTPServer, th
             model = body.get("model", "")
             messages = body.get("messages", [])
             has_tool_result = any(m.get("role") == "tool" for m in messages)
+            user_text = "\n".join(str(m.get("content") or "") for m in messages if m.get("role") == "user")
 
             if not has_tool_result:
-                if model == "glm-5.3":
+                if "VERDICT: PASS" in user_text:
+                    msg = {
+                        "role": "assistant",
+                        "content": "VERDICT: PASS\n- Mock supervisor verified all DAG nodes.",
+                    }
+                    finish_reason = "stop"
+                elif "# Node task (dag_a)" in user_text:
+                    msg = {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_dag_a",
+                                "type": "function",
+                                "function": {
+                                    "name": "Write",
+                                    "arguments": json.dumps(
+                                        {"path": f"a_{state.target_name}", "content": "partA"}
+                                    ),
+                                },
+                            }
+                        ],
+                    }
+                    finish_reason = "tool_calls"
+                elif "# Node task (dag_b)" in user_text:
+                    msg = {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_dag_b",
+                                "type": "function",
+                                "function": {
+                                    "name": "Write",
+                                    "arguments": json.dumps(
+                                        {"path": f"b_{state.target_name}", "content": "partB"}
+                                    ),
+                                },
+                            }
+                        ],
+                    }
+                    finish_reason = "tool_calls"
+                elif model == "glm-5.3":
                     msg = {
                         "role": "assistant",
                         "content": "",
@@ -130,6 +178,7 @@ def _start_mock_server(state: _MockVerifyState) -> tuple[ThreadingHTTPServer, th
                             }
                         ],
                     }
+                    finish_reason = "tool_calls"
                 else:
                     msg = {
                         "role": "assistant",
@@ -147,7 +196,7 @@ def _start_mock_server(state: _MockVerifyState) -> tuple[ThreadingHTTPServer, th
                             }
                         ],
                     }
-                finish_reason = "tool_calls"
+                    finish_reason = "tool_calls"
             else:
                 msg = {
                     "role": "assistant",
@@ -255,26 +304,80 @@ async def run_verify(args: argparse.Namespace) -> bool:
                     r_text = _extract_text(r_res)
                     assert not r_res.isError and "glm-5.3" in r_text, f"mock read failed: {r_text}"
 
-                    # 3. Verify headers & model routing
+                    # 3. Verify headers & model routing for single delegations
                     models_seen = [c["model"] for c in state.calls]
                     sessions_seen = {c["x-opencode-session"] for c in state.calls}
                     assert "deepseek-v4.1-flash" in models_seen, f"missing deepseek model: {models_seen}"
                     assert "glm-5.3" in models_seen, f"missing glm-5.3 model: {models_seen}"
                     assert len(sessions_seen) == 1 and next(iter(sessions_seen)).startswith("ses_")
 
-                    # 4. Recovery & ack round-trip
+                    # 4. Parallel DAG + Supervisor smoke check
+                    dag_a_name = f"a_{target_name}"
+                    dag_b_name = f"b_{target_name}"
+                    dag_res = await client.call_tool(
+                        "execute_dag_with_contract",
+                        {
+                            "conversation_id": "verify-mock-dag",
+                            "dag": {
+                                "version": 1,
+                                "goal": "Create two disjoint files in parallel and review",
+                                "max_concurrency": 2,
+                                "nodes": [
+                                    {
+                                        "id": "dag_a",
+                                        "task": f"Create {dag_a_name}",
+                                        "contract": {
+                                            "version": 1,
+                                            "intent": "implement",
+                                            "permissions": {
+                                                "tools": ["Write"],
+                                                "read_paths": [dag_a_name],
+                                                "write_paths": [dag_a_name],
+                                            },
+                                        },
+                                    },
+                                    {
+                                        "id": "dag_b",
+                                        "task": f"Create {dag_b_name}",
+                                        "contract": {
+                                            "version": 1,
+                                            "intent": "implement",
+                                            "permissions": {
+                                                "tools": ["Write"],
+                                                "read_paths": [dag_b_name],
+                                                "write_paths": [dag_b_name],
+                                            },
+                                        },
+                                    },
+                                ],
+                                "supervisor": {
+                                    "enabled": True,
+                                    "model": "deepseek-flash",
+                                    "auto_fix_rounds": 0,
+                                },
+                            },
+                        },
+                    )
+                    dag_text = _extract_text(dag_res)
+                    assert not dag_res.isError and "VERDICT: PASS" in dag_text, f"mock DAG failed: {dag_text}"
+                    assert (workspace / dag_a_name).read_text(encoding="utf-8") == "partA"
+                    assert (workspace / dag_b_name).read_text(encoding="utf-8") == "partB"
+
+                    # 5. Recovery & ack round-trip
                     rec = json.loads(_extract_text(await client.call_tool("get_mutation_recovery", {})))
-                    assert rec["ok"] and rec["count"] >= 1
+                    assert rec["ok"] and rec["count"] >= 3
                     tids = [item["transaction_id"] for item in rec["pending"]]
                     ack = json.loads(
                         _extract_text(await client.call_tool("acknowledge_mutations", {"transaction_ids": tids}))
                     )
                     assert ack["ok"] and set(tids).issubset(set(ack["acknowledged"]))
-                    print(f"PASS mock verify: {len(tool_names)} tools, models={sorted(set(models_seen))}, session_ok=True")
+                    print(f"PASS mock verify: {len(tool_names)} tools, models={sorted(set(models_seen))}, dag_ok=True")
                     return True
         finally:
-            if target_path.exists():
-                target_path.unlink()
+            for extra_name in (target_name, f"a_{target_name}", f"b_{target_name}"):
+                p = workspace / extra_name
+                if p.exists():
+                    p.unlink()
             server.shutdown()
             server.server_close()
             thread.join(timeout=3)

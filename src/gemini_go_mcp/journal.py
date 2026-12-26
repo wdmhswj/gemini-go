@@ -31,15 +31,31 @@ def _workspace_key(workspace: Path) -> str:
     return hashlib.sha256(str(workspace.resolve()).encode("utf-8")).hexdigest()[:16]
 
 
+_JOURNAL_LOCKS_GUARD = threading.Lock()
+_JOURNAL_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _lock_for_journal_file(path: Path) -> threading.Lock:
+    key = str(path.resolve(strict=False)).lower()
+    with _JOURNAL_LOCKS_GUARD:
+        lock = _JOURNAL_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _JOURNAL_LOCKS[key] = lock
+        return lock
+
+
 class MutationJournal:
     """Thread-safe JSON journal storing pending mutation records per workspace."""
 
     def __init__(self, state_dir: Path) -> None:
         self.transactions_dir = state_dir / "transactions"
-        self._lock = threading.Lock()
 
     def _journal_file(self, workspace: Path) -> Path:
         return self.transactions_dir / f"{_workspace_key(workspace)}.json"
+
+    def _lock_for(self, workspace: Path) -> threading.Lock:
+        return _lock_for_journal_file(self._journal_file(workspace))
 
     def _load_unlocked(self, workspace: Path) -> list[dict]:
         path = self._journal_file(workspace)
@@ -59,13 +75,13 @@ class MutationJournal:
         atomic_write_text(path, text)
 
     def record(self, workspace: Path, entry: MutationRecord) -> None:
-        with self._lock:
+        with self._lock_for(workspace):
             entries = self._load_unlocked(workspace)
             entries.append(entry.to_dict())
             self._save_unlocked(workspace, entries)
 
     def query(self, workspace: Path) -> list[dict]:
-        with self._lock:
+        with self._lock_for(workspace):
             entries = self._load_unlocked(workspace)
         enriched: list[dict] = []
         for item in entries:
@@ -76,7 +92,7 @@ class MutationJournal:
 
     def acknowledge(self, workspace: Path, transaction_ids: list[str]) -> tuple[list[str], list[dict]]:
         wanted = {tid for tid in transaction_ids if isinstance(tid, str) and tid}
-        with self._lock:
+        with self._lock_for(workspace):
             entries = self._load_unlocked(workspace)
             removed: list[str] = []
             remaining: list[dict] = []

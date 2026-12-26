@@ -24,6 +24,11 @@ EXPECTED_TOOLS = {
     "send_delegation_message",
     "cancel_delegation",
     "get_delegation_result",
+    "execute_dag_with_contract",
+    "start_dag_with_contract",
+    "wait_for_dag",
+    "get_dag_status",
+    "get_dag_result",
     "get_mutation_recovery",
     "acknowledge_mutations",
 }
@@ -50,7 +55,16 @@ def test_mcp_stdio_end_to_end(tmp_path: Path):
     def handler(body, headers, idx):
         model = body["model"]
         has_tool = any(m.get("role") == "tool" for m in body["messages"])
+        user_text = "\n".join(str(m.get("content") or "") for m in body["messages"] if m.get("role") == "user")
         if not has_tool:
+            if "VERDICT: PASS" in user_text:
+                return make_text_response(model, "VERDICT: PASS\n- E2E supervisor ok.")
+            if "# Node task (node_a)" in user_text:
+                return make_tool_response(model, [("wa", "Write", {"path": "dag_a.txt", "content": "alpha"})])
+            if "# Node task (node_b)" in user_text:
+                return make_tool_response(model, [("wb", "Write", {"path": "dag_b.txt", "content": "beta"})])
+            if "# Node task (node_c)" in user_text:
+                return make_tool_response(model, [("wc", "Write", {"path": "dag_c.txt", "content": "gamma"})])
             if model == "deepseek-v4.1-flash":
                 return make_tool_response(model, [("w1", "Write", {"path": "ds.txt", "content": "from-deepseek"})])
             if model == "minimax-m4":
@@ -168,18 +182,95 @@ def test_mcp_stdio_end_to_end(tmp_path: Path):
                     assert res_bg["status"] == "completed"
                     assert (ws / "mm.txt").read_text(encoding="utf-8") == "from-minimax"
 
-                    # Recovery & acknowledge
+                    # Background DAG + Supervisor over MCP stdio
+                    dag_start = json.loads(
+                        _text(
+                            await client.call_tool(
+                                "start_dag_with_contract",
+                                {
+                                    "conversation_id": "conv-dag-e2e",
+                                    "dag": {
+                                        "version": 1,
+                                        "goal": "Create dag_a, dag_b in parallel then dag_c, plus supervisor review",
+                                        "max_concurrency": 2,
+                                        "nodes": [
+                                            {
+                                                "id": "node_a",
+                                                "task": "Write dag_a.txt",
+                                                "contract": {
+                                                    "version": 1,
+                                                    "intent": "implement",
+                                                    "permissions": {
+                                                        "tools": ["Write"],
+                                                        "read_paths": ["dag_a.txt"],
+                                                        "write_paths": ["dag_a.txt"],
+                                                    },
+                                                },
+                                            },
+                                            {
+                                                "id": "node_b",
+                                                "task": "Write dag_b.txt",
+                                                "contract": {
+                                                    "version": 1,
+                                                    "intent": "implement",
+                                                    "permissions": {
+                                                        "tools": ["Write"],
+                                                        "read_paths": ["dag_b.txt"],
+                                                        "write_paths": ["dag_b.txt"],
+                                                    },
+                                                },
+                                            },
+                                            {
+                                                "id": "node_c",
+                                                "depends_on": ["node_a", "node_b"],
+                                                "task": "Write dag_c.txt",
+                                                "contract": {
+                                                    "version": 1,
+                                                    "intent": "implement",
+                                                    "permissions": {
+                                                        "tools": ["Write"],
+                                                        "read_paths": ["dag_*.txt"],
+                                                        "write_paths": ["dag_c.txt"],
+                                                    },
+                                                },
+                                            },
+                                        ],
+                                        "supervisor": {
+                                            "enabled": True,
+                                            "model": "glm",
+                                            "auto_fix_rounds": 0,
+                                        },
+                                    },
+                                },
+                            )
+                        )
+                    )
+                    assert dag_start["ok"] and dag_start["dag_id"].startswith("dag_")
+                    did = dag_start["dag_id"]
+                    dres = json.loads(
+                        _text(await client.call_tool("wait_for_dag", {"dag_id": did, "wait_seconds": 15}))
+                    )
+                    assert dres["ok"] and dres["ready"] and dres["status"] == "completed"
+                    assert "VERDICT: PASS" in dres["formatted"]
+                    assert "rounds" not in (dres["result"].get("supervisor") or {})
+                    assert (ws / "dag_a.txt").read_text(encoding="utf-8") == "alpha"
+                    assert (ws / "dag_b.txt").read_text(encoding="utf-8") == "beta"
+                    assert (ws / "dag_c.txt").read_text(encoding="utf-8") == "gamma"
+
+                    # Recovery & acknowledge (2 single + 3 DAG files = 5 mutations)
                     rec = json.loads(_text(await client.call_tool("get_mutation_recovery", {})))
-                    assert rec["ok"] and rec["count"] == 2
+                    assert rec["ok"] and rec["count"] == 5
                     tids = [item["transaction_id"] for item in rec["pending"]]
                     ack = json.loads(_text(await client.call_tool("acknowledge_mutations", {"transaction_ids": tids})))
                     assert ack["ok"] and set(tids) == set(ack["acknowledged"]) and ack["pending"] == []
 
-                    # Check deterministic x-opencode-session for conv-abc requests
+                    # Check deterministic x-opencode-session for conv-abc requests (excluding DAG sub-sessions)
                     conv_sessions = {
                         r["headers"]["x-opencode-session"]
                         for r in srv.requests
-                        if r["body"]["model"] in ("deepseek-v4.1-flash", "glm-5.3", "kimi-k3.2-flash")
+                        if ":node:" not in r["headers"]["x-opencode-session"]
+                        and ":supervisor:" not in r["headers"]["x-opencode-session"]
+                        and r["body"]["model"] in ("deepseek-v4.1-flash", "glm-5.3", "kimi-k3.2-flash")
                     }
                     assert len(conv_sessions) == 1 and next(iter(conv_sessions)).startswith("ses_")
 

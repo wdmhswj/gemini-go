@@ -104,20 +104,34 @@ read -rs OPENCODE_GO_API_KEY; export OPENCODE_GO_API_KEY
 .\.venv\Scripts\python.exe -m pytest -v tests
 ```
 
-## 暴露的 MCP 工具（11 个）
+## 暴露的 MCP 工具（16 个）
 
+### 基础与单任务委派（11 个）
 - `ping`：健康检查与配置摘要
 - `list_opencode_go_models`：列出本地配置的模型 profile 与可选远端 `/models`
-- 全局安装后，如果当前对话所在的项目目录与 `ping` 返回的默认 `workspace` 不同，请在调用委派及恢复工具时显式传入 `workspace` 参数（如 `"workspace": "D:\\projects\\my-app"`）。
-- `delegate_with_contract`：同步契约编码委派（禁止 Bash；`Write` 仅创建新文件，修改用 `Edit`）
-- `delegate_readonly_with_contract`：同步契约只读委派（`write_paths` 必须为空）
-- `start_delegation_with_contract`：后台启动契约委派并返回 `job_id`
-- `get_delegation_status`：查询后台任务状态
+- 全局安装后，如果当前对话所在的项目目录与 `ping` 返回的默认 `workspace` 不同，请在调用委派、DAG 及恢复工具时显式传入 `workspace` 参数（如 `"workspace": "D:\\projects\\my-app"`）。
+- `delegate_with_contract`：同步契约编码委派（禁止 Bash；`Write` 仅创建新文件，修改用 `Edit`；不同文件的写任务可并发执行）
+- `delegate_readonly_with_contract`：同步契约只读委派（`write_paths` 必须为空，可自由并发）
+- `start_delegation_with_contract`：后台启动单任务契约委派并返回 `job_id`
+- `get_delegation_status`：查询后台单任务状态
 - `send_delegation_message`：向运行中的后台任务投递纠偏/引导消息（不可扩权）
-- `cancel_delegation`：取消后台任务
-- `get_delegation_result`：获取后台任务结果
+- `cancel_delegation`：取消运行中的后台单任务（`job_id`）或后台 DAG（`dag_id`）
+- `get_delegation_result`：获取后台单任务结果
 - `get_mutation_recovery`：列出待确认的变更日志与实时 SHA-256 回读状态
 - `acknowledge_mutations`：确认已审查的 `transaction_ids`
+
+### DAG 并行 + 子代理监工（5 个，v0.2.0 / v0.2.1）
+- `execute_dag_with_contract`：同步执行多节点有向无环图（DAG）与可选子代理监工（适合预计 < 2 分钟的中小 DAG）
+- `start_dag_with_contract`：后台启动 DAG + 子代理监工并返回 `dag_id`（推荐用于多波次大项目，彻底规避宿主 3 分钟单次工具超时）
+- `wait_for_dag`：**服务端长轮询等待工具**（默认阻塞至多 150 秒，在宿主 3 分钟超时内安全等待；完成立即返回紧凑汇总结果，未完成返回极简状态，彻底消除高频轮询主模型 token 浪费）
+- `get_dag_status`：即时查询后台 DAG 紧凑进度（传 `verbose=true` 查看逐节点明细）
+- `get_dag_result`：获取汇总后的 DAG 交付报告（默认紧凑 JSON + Markdown 摘要，不再溢出到磁盘；含并行加速比、监工审查结论、校验命令退出码、总 token 统计与全部 `transaction_ids`）
+
+### DAG 并行与子代理监工特性（v0.2.0）
+- **文件级互斥锁（File-Disjoint Locking）**：基于保守 glob 相交判定，允许 `write_paths` 互不相交的并行节点或单任务真正并发写入，同时阻止潜在写冲突；DAG 静态编译期即完成环检测、策略编译与并行写冲突校验，零 API 浪费。
+- **上游自动交接（Upstream Handoff Injection）**：上游节点完成后自动将修改文件清单与精简摘要注入直接下游节点，无需 Gemini 主模型逐轮中转。
+- **节点级瞬态重试与断点恢复**：节点遇到网络/限流/截断等可重试错误时自动结合 `MutationJournal` 断点恢复并重试。
+- **DeepSeek 子代理监工（Supervisor Reviewer + Auto-Fix）**：DAG 节点完成后，先由 MCP 服务端执行主模型指定的白名单本地校验命令（`shell=False`、剥离全部 API Key 环境变量、禁止 `-c`/`-e` 内联代码执行；子代理本身仍无 Bash 权限），再由只读监工子代理（如 `deepseek-flash` / `deepseek-pro` / `glm`）审查跨模块一致性与测试失败根因；若返回 `VERDICT: NEEDS_FIX` 且配置了 `auto_fix_rounds`，监工自动在原 DAG `write_paths` 边界内派发修复子代理并复测，最后一次汇总交付给 Gemini 主模型做终审与兜底。
 
 ## 结构化上下文与紧凑模式
 

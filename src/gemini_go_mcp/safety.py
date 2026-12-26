@@ -5,6 +5,7 @@ import hashlib
 import os
 import re
 import tempfile
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -207,6 +208,107 @@ def is_explicit_pattern(pattern: str) -> bool:
 
 def has_glob_meta(pattern: str) -> bool:
     return any(ch in pattern for ch in "*?[")
+
+
+def _norm_glob_pattern(pattern: str) -> str:
+    cleaned = strip_dot_slash(pattern.replace("\\", "/").strip())
+    return cleaned.lower() if os.name == "nt" else cleaned
+
+
+def _literal_prefix(segment: str) -> str:
+    for idx, ch in enumerate(segment):
+        if ch in "*?[":
+            return segment[:idx]
+    return segment
+
+
+def _literal_suffix(segment: str) -> str:
+    for idx in range(len(segment) - 1, -1, -1):
+        if segment[idx] in "*?[":
+            return segment[idx + 1 :]
+    return segment
+
+
+def _segment_may_overlap(seg_a: str, seg_b: str) -> bool:
+    if seg_a == seg_b:
+        return True
+    meta_a = has_glob_meta(seg_a)
+    meta_b = has_glob_meta(seg_b)
+    if not meta_a and not meta_b:
+        return False
+    if not meta_a:
+        return match_glob_pattern(seg_a, seg_b)
+    if not meta_b:
+        return match_glob_pattern(seg_b, seg_a)
+    pa, pb = _literal_prefix(seg_a), _literal_prefix(seg_b)
+    if pa and pb and not (pa.startswith(pb) or pb.startswith(pa)):
+        return False
+    sa, sb = _literal_suffix(seg_a), _literal_suffix(seg_b)
+    if sa and sb and not (sa.endswith(sb) or sb.endswith(sa)):
+        return False
+    return True
+
+
+def patterns_may_overlap(pat_a: str, pat_b: str) -> bool:
+    """Conservatively check whether two workspace-relative glob patterns can match a common path.
+
+    Returns False only when the two patterns are provably disjoint; returns True
+    whenever an overlap is possible so parallel writers never race on the same file.
+    """
+    a = _norm_glob_pattern(pat_a)
+    b = _norm_glob_pattern(pat_b)
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    meta_a = has_glob_meta(a)
+    meta_b = has_glob_meta(b)
+    if not meta_a and not meta_b:
+        return False
+    if not meta_a:
+        return match_glob_pattern(a, b)
+    if not meta_b:
+        return match_glob_pattern(b, a)
+
+    segs_a = [s for s in a.split("/") if s]
+    segs_b = [s for s in b.split("/") if s]
+    a_has_ds = any("**" in s for s in segs_a)
+    b_has_ds = any("**" in s for s in segs_b)
+    if not a_has_ds and not b_has_ds:
+        if len(segs_a) != len(segs_b):
+            return False
+        return all(_segment_may_overlap(sa, sb) for sa, sb in zip(segs_a, segs_b))
+
+    i = 0
+    while i < len(segs_a) and i < len(segs_b):
+        if "**" in segs_a[i] or "**" in segs_b[i]:
+            break
+        if not _segment_may_overlap(segs_a[i], segs_b[i]):
+            return False
+        i += 1
+
+    ra, rb = len(segs_a) - 1, len(segs_b) - 1
+    while ra >= 0 and rb >= 0:
+        if "**" in segs_a[ra] or "**" in segs_b[rb]:
+            break
+        if not _segment_may_overlap(segs_a[ra], segs_b[rb]):
+            return False
+        ra -= 1
+        rb -= 1
+
+    return True
+
+
+def pattern_sets_overlap(set_a: Iterable[str], set_b: Iterable[str]) -> bool:
+    """Return True if any pattern in set_a may overlap any pattern in set_b."""
+    list_b = tuple(set_b)
+    if not list_b:
+        return False
+    for a in set_a:
+        for b in list_b:
+            if patterns_may_overlap(a, b):
+                return True
+    return False
 
 
 def read_bytes_with_identity(path: Path, max_bytes: int = MAX_TEXT_FILE_BYTES) -> tuple[bytes, FileIdentity]:

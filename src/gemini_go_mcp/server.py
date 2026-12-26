@@ -19,19 +19,23 @@ from . import __version__
 from .agent_loop import AgentLoopError
 from .config import Config, state_dir
 from .contract import TaskContractInput, compile_policy
+from .dag import DagSpecInput, compile_dag
 from .job_manager import DelegationJobManager, JobError
 from .journal import MutationJournal
 from .models import resolve_model
 from .provider import ProviderError, fetch_remote_models, make_session_id
-from .result_format import format_sync_result
+from .result_format import format_dag_result, format_sync_result
 from .task_context import ContextError, TaskContext, render_context
 
 HOST_INSTRUCTIONS = (
-    "Delegate bounded coding edits and read-only analysis to OpenCode Go models "
-    "(DeepSeek, GLM, Kimi, MiniMax) via Task Contracts. No chat history is inherited. "
-    "Use structured context (keys from one explicit read-only *.context.json) for "
-    "complex sync tasks. Never send secrets or grant shell access. On interruption "
-    "call get_mutation_recovery and inspect actual files. Review diffs and test locally."
+    "Delegate bounded coding edits, read-only analysis, and multi-module parallel DAG workflows "
+    "with a Subagent Supervisor/Reviewer to OpenCode Go models (DeepSeek, GLM, Kimi, MiniMax) "
+    "via Task Contracts. No chat history is inherited. For multi-module work (>= 3 modules/files "
+    "with independent components), plan a DAG with disjoint write_paths and optional supervisor "
+    "(review + allowlisted verify_command + bounded auto_fix_rounds) using start_dag_with_contract, "
+    "then wait efficiently with wait_for_dag(dag_id, wait_seconds=150) (avoid rapid status polling). "
+    "Never send secrets or grant subagent shell access. On interruption call get_mutation_recovery "
+    "and inspect actual files. Review diffs and test locally."
 )
 
 mcp = FastMCP("gemini-go-mcp", instructions=HOST_INSTRUCTIONS)
@@ -110,6 +114,23 @@ def _prepare(
     full_task = f"{task}\n\n# Additional context\n{rendered_ctx}" if rendered_ctx else task
     session_id = make_session_id(conversation_id)
     return config, policy, resolved, full_task, session_id
+
+
+def _prepare_dag(
+    dag: DagSpecInput,
+    *,
+    conversation_id: str,
+    workspace: str = "",
+):
+    if _mode() == "off":
+        raise JobError("gemini-go delegation is disabled (GEMINI_GO_MODE=off)")
+    try:
+        config = Config.load(require_api_key=True, workspace_override=_workspace_override(workspace))
+        compiled = compile_dag(dag, config)
+    except (ContextError, ValueError, RuntimeError) as exc:
+        raise JobError(str(exc)) from None
+    session_id = make_session_id(conversation_id)
+    return config, compiled, session_id
 
 
 async def _run_sync(
@@ -300,7 +321,7 @@ def send_delegation_message(job_id: str, message: str) -> str:
 
 @mcp.tool(annotations=_CANCEL)
 def cancel_delegation(job_id: str) -> str:
-    """Request cancellation of a running background delegation job."""
+    """Request cancellation of a running background delegation job or DAG run (job_id or dag_id)."""
     try:
         return _json({"ok": True, **job_manager.cancel(job_id)})
     except JobError as exc:
@@ -317,6 +338,173 @@ def get_delegation_result(job_id: str) -> str:
     if payload.get("status") == "completed" and isinstance(payload.get("result"), dict):
         payload["formatted"] = format_sync_result(payload["result"])
     return _json({"ok": True, **payload})
+
+
+@mcp.tool(annotations=_AGENT_EXEC)
+async def execute_dag_with_contract(
+    dag: DagSpecInput,
+    conversation_id: str = "",
+    workspace: str = "",
+) -> str:
+    """Execute a multi-node parallel DAG + optional Subagent Supervisor/Reviewer synchronously."""
+    try:
+        config, compiled, session_id = _prepare_dag(
+            dag,
+            conversation_id=conversation_id,
+            workspace=workspace,
+        )
+    except JobError as exc:
+        return f"ERROR: {exc}"
+
+    cancel_event = threading.Event()
+    worker = asyncio.create_task(
+        asyncio.to_thread(
+            job_manager.run_dag_sync,
+            compiled,
+            config,
+            session_id=session_id,
+            journal=_journal(),
+            cancel_event=cancel_event,
+        )
+    )
+    try:
+        result = await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        cancel_event.set()
+        try:
+            await asyncio.shield(worker)
+        except Exception:
+            pass
+        raise
+    except (JobError, AgentLoopError, ProviderError) as exc:
+        return f"ERROR: {exc}"
+    except Exception as exc:
+        return f"ERROR: unexpected gemini-go DAG failure ({type(exc).__name__}): {exc}"
+
+    return format_dag_result(result)
+
+
+@mcp.tool(annotations=_AGENT_EXEC)
+def start_dag_with_contract(
+    dag: DagSpecInput,
+    conversation_id: str = "",
+    workspace: str = "",
+) -> str:
+    """Validate and start a parallel DAG + optional Subagent Supervisor in the background."""
+    try:
+        config, compiled, session_id = _prepare_dag(
+            dag,
+            conversation_id=conversation_id,
+            workspace=workspace,
+        )
+        payload = job_manager.start_dag(
+            compiled,
+            config,
+            session_id=session_id,
+            journal=_journal(),
+        )
+    except JobError as exc:
+        return _json({"ok": False, "error": str(exc)})
+    return _json({"ok": True, **payload})
+
+
+def _compact_dag_payload(payload: dict, *, include_details: bool = False) -> dict:
+    out = dict(payload)
+    res = out.get("result")
+    if out.get("ready") and isinstance(res, dict):
+        out["formatted"] = format_dag_result(res)
+        if not include_details:
+            sup = res.get("supervisor")
+            compact_sup = None
+            if isinstance(sup, dict):
+                compact_sup = {
+                    k: v
+                    for k, v in sup.items()
+                    if k not in ("rounds", "final_review")
+                }
+                if isinstance(compact_sup.get("last_verify"), dict):
+                    lv = dict(compact_sup["last_verify"])
+                    if lv.get("passed") and isinstance(lv.get("output"), str) and len(lv["output"]) > 400:
+                        lv["output"] = lv["output"][-400:]
+                    compact_sup["last_verify"] = lv
+            out["result"] = {
+                "status": res.get("status"),
+                "node_count": res.get("node_count"),
+                "counts": res.get("counts"),
+                "wall_seconds": res.get("wall_seconds"),
+                "worker_wall_seconds": res.get("worker_wall_seconds"),
+                "worker_compute_seconds": res.get("worker_compute_seconds"),
+                "parallel_speedup": res.get("parallel_speedup"),
+                "turns_used": res.get("turns_used"),
+                "tool_calls": res.get("tool_calls"),
+                "tokens": res.get("tokens"),
+                "worker_tokens": res.get("worker_tokens"),
+                "supervisor_tokens": res.get("supervisor_tokens"),
+                "changed_files": [
+                    {
+                        "path": f.get("path"),
+                        "status": f.get("status"),
+                        "readback": f.get("readback"),
+                        **({"warning": f["warning"]} if f.get("warning") else {}),
+                    }
+                    for f in (res.get("changed_files") or [])
+                ],
+                "transaction_ids": res.get("transaction_ids") or [],
+                "workspace_readback": res.get("workspace_readback"),
+                "policy_violations": res.get("policy_violations") or [],
+                "verification_status": res.get("verification_status"),
+                "supervisor": compact_sup,
+            }
+    return out
+
+
+@mcp.tool(annotations=_READ_ONLY)
+def get_dag_status(dag_id: str, verbose: bool = False) -> str:
+    """Get compact (or verbose) live progress of a background DAG run."""
+    try:
+        return _json({"ok": True, **job_manager.dag_status(dag_id, verbose=verbose)})
+    except JobError as exc:
+        return _json({"ok": False, "error": str(exc)})
+
+
+@mcp.tool(annotations=_READ_ONLY)
+async def wait_for_dag(
+    dag_id: str,
+    wait_seconds: int = 150,
+    include_details: bool = False,
+) -> str:
+    """Long-poll a background DAG up to wait_seconds (1..155s); returns compact status if still running or final result when ready."""
+    cancel_event = threading.Event()
+    worker = asyncio.create_task(
+        asyncio.to_thread(
+            job_manager.wait_dag,
+            dag_id,
+            wait_seconds=wait_seconds,
+            cancel_event=cancel_event,
+        )
+    )
+    try:
+        payload = await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        cancel_event.set()
+        try:
+            await asyncio.shield(worker)
+        except Exception:
+            pass
+        raise
+    except JobError as exc:
+        return _json({"ok": False, "error": str(exc)})
+    return _json({"ok": True, **_compact_dag_payload(payload, include_details=include_details)})
+
+
+@mcp.tool(annotations=_BOOKKEEPING)
+def get_dag_result(dag_id: str, include_details: bool = False) -> str:
+    """Retrieve the consolidated result and formatted handoff of a background DAG run."""
+    try:
+        payload = job_manager.dag_result(dag_id)
+    except JobError as exc:
+        return _json({"ok": False, "error": str(exc)})
+    return _json({"ok": True, **_compact_dag_payload(payload, include_details=include_details)})
 
 
 @mcp.tool(annotations=_BOOKKEEPING)

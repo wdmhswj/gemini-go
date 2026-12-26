@@ -1,6 +1,8 @@
 {
   "contract": "contract.py defines strict Pydantic v2 TaskContractInput (no extra keys, no Bash) and compiles EffectivePolicy with immutable built-in deny patterns.",
+  "dag": "dag.py defines strict DagSpecInput/DagNodeInput/SupervisorConfigInput, Kahn cycle detection, parallel write_paths disjointness proof, ThreadPoolExecutor scheduler with upstream handoff injection, and Supervisor review + allowlisted verify_command + bounded auto-fix loop.",
+  "locking": "job_manager.py uses WorkspaceWriteLockTable (via safety.pattern_sets_overlap) to allow concurrent disjoint writes and unrestricted readonly runs while preventing overlapping writes, and manages both single job_* and background dag_* lifecycles.",
   "models": "models.py maps public profiles (deepseek-flash, deepseek-pro, glm, glm-flash, glm-5.4, kimi, minimax, minimax-flash) and allowlisted OpenCode Go IDs.",
-  "format": "result_format.format_sync_result(result: dict) -> str emits [gemini-go handoff] by default, or [gemini-go compact] when GEMINI_GO_COMPACT=1 and all verification checks pass.",
+  "format": "result_format.py formats single runs ([gemini-go handoff]/[gemini-go compact]) and DAG runs ([gemini-go dag handoff]/[gemini-go dag compact]) with speedup, tokens, supervisor verdict, and transaction_ids.",
   "deploy": "deploy.py manages Antigravity plugin/standalone installs with SHA-256 backups and drift detection without touching ~/.gemini/config/config.json."
 }
